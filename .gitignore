@@ -38,3 +38,5 @@ Characteristic-Designator.xlsx
 
 stress_test_output/
 sample.pdf
+# Keep the Windows build specification
+!FAIR-y.spec

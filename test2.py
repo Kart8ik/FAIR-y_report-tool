@@ -5,11 +5,14 @@ from tkinter import messagebox, filedialog, ttk, colorchooser
 from PIL import Image, ImageTk
 from openpyxl import load_workbook
 from openpyxl.utils import range_boundaries
+from openpyxl.drawing.image import Image as WorkbookImage
 from datetime import datetime
-import shutil
 from copy import copy
+from io import BytesIO
 import sys, os
 import json
+import re
+import math
 
 DEFAULT_BALLOON_COLOR = "#ff0000"
 HIGHLIGHT_FILL_COLOR = "SkyBlue"
@@ -25,6 +28,35 @@ def normalize_balloon_color(value, fallback=None):
         if all(ch in "0123456789abcdefABCDEF" for ch in hex_part):
             return f"#{hex_part.lower()}"
     return normalize_balloon_color(fallback, DEFAULT_BALLOON_COLOR) if fallback != DEFAULT_BALLOON_COLOR else DEFAULT_BALLOON_COLOR
+
+
+FEASIBLE_BALLOON_COLOR = "#00a651"
+NOT_FEASIBLE_BALLOON_COLOR = "#e00000"
+
+
+def balloon_display_color(balloon):
+    decision = str(balloon.get("feasibility", "")).strip().lower()
+    if decision == "feasible":
+        return FEASIBLE_BALLOON_COLOR
+    if decision == "not feasible":
+        return NOT_FEASIBLE_BALLOON_COLOR
+    return normalize_balloon_color(balloon.get("color"))
+
+
+def not_feasible_arrow_segments(x, y, radius):
+    """Return a small outward arrow above a not-feasible balloon."""
+    direction = (2 ** -0.5, -(2 ** -0.5))
+    start_scale, tip_scale, head_length = .96, 1.7, max(5, radius * .6)
+    sx, sy = x + radius * start_scale * direction[0], y + radius * start_scale * direction[1]
+    tx, ty = x + radius * tip_scale * direction[0], y + radius * tip_scale * direction[1]
+    head_angle = 0.48
+    head_points = []
+    for sign in (-1, 1):
+        angle = head_angle * sign
+        bx = tx - head_length * (direction[0] * math.cos(angle) - direction[1] * math.sin(angle))
+        by = ty - head_length * (direction[0] * math.sin(angle) + direction[1] * math.cos(angle))
+        head_points.append((bx, by))
+    return [((sx, sy), (tx, ty)), ((tx, ty), head_points[0]), ((tx, ty), head_points[1])]
 
 
 def hex_to_fitz_rgb(value):
@@ -76,7 +108,8 @@ doc = None
 num_pages = 0
 current_page_index = 0
 current_page = None  # set after a PDF is opened via open_pdf()
-TEMPLATE_XLSX = resource_path("FORMAT_WORBYN_2.xlsx")
+TEMPLATE_XLSX = resource_path("FAIR_REPORT_TEMPLATE.xlsx")
+TECHNICAL_FEASIBILITY_XLSX = resource_path("TECHNICAL_FEASIBILITY_TEMPLATE.xlsx")
 
 # ================= STATE =================
 zoom = 1.5
@@ -164,6 +197,381 @@ def inverse_rotate_coords(x, y, w, h, rot):
     return x, y
 
 
+def format_zone_label(value):
+    text = str(value or "").strip()
+    match = re.fullmatch(r"([A-Z])\s*-?\s*(\d+)", text, flags=re.IGNORECASE)
+    return f"{match.group(1).upper()}-{match.group(2)}" if match else text
+
+
+def next_balloon_number():
+    if not balloons:
+        return 1
+    try:
+        return int(balloons[-1]["no"]) + 1
+    except (TypeError, ValueError, KeyError):
+        return len(balloons) + 1
+
+
+def enable_searchable_combobox(combo):
+    """Complete text in place without opening the dropdown or moving focus."""
+    all_values = tuple(combo.cget("values"))
+    searchable_values = tuple(
+        value for value in all_values if value and not str(value).startswith("---")
+    )
+    ignored_keys = {
+        "Return", "Tab", "Escape", "Up", "Down", "Left", "Right",
+        "Home", "End", "Shift_L", "Shift_R", "Control_L", "Control_R",
+        "Alt_L", "Alt_R", "Caps_Lock",
+    }
+
+    def filter_choices(event=None):
+        if event and event.keysym in ignored_keys:
+            return
+        typed = combo.get()
+        query = typed.strip().casefold()
+        if not query:
+            combo.configure(values=all_values)
+            return
+        matches = [
+            value for value in searchable_values
+            if str(value).casefold().startswith(query)
+        ]
+        # Keep the entry and its selection under the user's control. In
+        # particular, deleting text or editing in the middle must stay possible.
+        combo.configure(values=all_values)
+        if not matches or (event and event.keysym in ("BackSpace", "Delete")):
+            return
+        try:
+            at_end = combo.index(tk.INSERT) == len(typed)
+            if at_end and len(str(matches[0])) > len(typed):
+                combo.set(matches[0])
+                combo.selection_range(len(typed), tk.END)
+                combo.icursor(len(typed))
+        except tk.TclError:
+            pass
+
+    def commit_match(event=None):
+        query = combo.get().strip().casefold()
+        if not query:
+            return "break"
+        exact = next((value for value in searchable_values if str(value).casefold() == query), None)
+        starts_with = next((value for value in searchable_values if str(value).casefold().startswith(query)), None)
+        contains = next((value for value in searchable_values if query in str(value).casefold()), None)
+        selection = exact or starts_with or contains
+        combo.configure(values=all_values)
+        if selection:
+            combo.set(selection)
+            combo.selection_clear()
+            combo.icursor(tk.END)
+            combo.event_generate("<<ComboboxSelected>>")
+        return "break"
+
+    combo.bind("<KeyRelease>", filter_choices, add="+")
+    combo.bind("<Return>", commit_match)
+    return commit_match
+
+
+def drawing_grid_axis(words, length, lane_width):
+    """Find a regularly spaced sequence starting at 1 (or A) on one border.
+
+    Each word is (position along border, distance from border, ordinal).
+    Reject isolated labels and gaps so drawing dimensions cannot extend a grid.
+    """
+    lanes = []
+    lane_tolerance = max(3, lane_width * .12)
+    for position, depth, ordinal in sorted(words, key=lambda item: item[1]):
+        if depth < 0 or depth > lane_width:
+            continue
+        lane = next((group for group in lanes if abs(group[0][1] - depth) <= lane_tolerance), None)
+        if lane is None:
+            lane = []
+            lanes.append(lane)
+        lane.append((position, depth, ordinal))
+
+    best = []
+    for lane in lanes:
+        by_ordinal = {}
+        for position, depth, ordinal in lane:
+            by_ordinal.setdefault(ordinal, []).append((position, depth))
+        for first, _ in by_ordinal.get(1, []):
+            for second, _ in by_ordinal.get(2, []):
+                step = second - first
+                if abs(step) < max(12, length * .025):
+                    continue
+                sequence = [(first, 1), (second, 2)]
+                ordinal = 3
+                while ordinal in by_ordinal:
+                    expected = first + (ordinal - 1) * step
+                    position, _ = min(by_ordinal[ordinal], key=lambda item: abs(item[0] - expected))
+                    if abs(position - expected) > abs(step) * .75:
+                        break
+                    sequence.append((position, ordinal))
+                    ordinal += 1
+                if len(sequence) > len(best):
+                    best = sequence
+    # A short run can also occur in a title block. Do not guess when the
+    # border does not provide enough evidence of a drawing grid.
+    if len(best) < 3 or abs(best[-1][0] - best[0][0]) < length * .30:
+        return []
+    return best
+
+
+def nearest_drawing_zone(page, x, y):
+    """Read the grid labels on this page's borders and locate the balloon."""
+    media = page.mediabox
+    width, height = media.width, media.height
+    # The user's view rotation must not change the printed zone names.
+    rotation = page.rotation
+    px, py = rotate_coords(x, y, width, height, rotation)
+    dw, dh = (height, width) if rotation in (90, 270) else (width, height)
+    # Drawing labels sit in the narrow margin. Use the shorter page dimension
+    # so wide sheets do not admit labels from the drawing itself.
+    margin = min(dw, dh) * .045
+    borders = {(edge, kind): [] for edge in ("top", "bottom", "left", "right")
+               for kind in ("number", "letter")}
+    for word in page.get_text("words"):
+        x0, y0, x1, y1, label = word[:5]
+        cx, cy = rotate_coords((x0 + x1) / 2, (y0 + y1) / 2, width, height, rotation)
+        label = str(label).strip()
+        if re.fullmatch(r"[1-9]\d?", label):
+            kind, ordinal = "number", int(label)
+        elif re.fullmatch(r"[A-Z]", label):
+            kind, ordinal = "letter", ord(label) - ord("A") + 1
+        else:
+            continue
+        borders["top", kind].append((cx, cy, ordinal))
+        borders["bottom", kind].append((cx, dh - cy, ordinal))
+        borders["left", kind].append((cy, cx, ordinal))
+        borders["right", kind].append((cy, dw - cx, ordinal))
+
+    axes = {(edge, kind): drawing_grid_axis(items, dw if edge in ("top", "bottom") else dh, margin)
+            for (edge, kind), items in borders.items()}
+
+    def locate(edges, kind, position):
+        results = []
+        for edge in edges:
+            sequence = axes[edge, kind]
+            if sequence:
+                results.append((len(sequence), min(sequence, key=lambda item: abs(item[0] - position))[1]))
+        if not results:
+            return None
+        # If opposing borders disagree, leave the zone for manual entry.
+        if len(results) > 1 and results[0][1] != results[1][1]:
+            return None
+        return max(results)[1]
+
+    horizontal, vertical = ("top", "bottom"), ("left", "right")
+    def score(edges, kind):
+        return sum(len(axes[edge, kind]) for edge in edges)
+
+    normal = score(horizontal, "number") + score(vertical, "letter")
+    reversed_layout = score(horizontal, "letter") + score(vertical, "number")
+    if normal == reversed_layout:
+        return ""
+    if normal > reversed_layout:
+        number = locate(horizontal, "number", px)
+        letter = locate(vertical, "letter", py)
+    else:
+        number = locate(vertical, "number", py)
+        letter = locate(horizontal, "letter", px)
+    return f"{chr(ord('A') + letter - 1)}-{number}" if letter and number else ""
+
+
+def nearest_drawing_requirement(page, x, y):
+    """Get the nominal dimension closest to a balloon location."""
+    media = page.mediabox
+    page_width, page_height = media.width, media.height
+    page_rotation = get_effective_rotation(page)
+    point_x, point_y = rotate_coords(x, y, page_width, page_height, page_rotation)
+    display_width, display_height = (
+        (page_height, page_width) if page_rotation in (90, 270)
+        else (page_width, page_height)
+    )
+    candidates = []
+    numeric_pattern = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+    for word in page.get_text("words"):
+        x0, y0, x1, y1, text = word[:5]
+        text = str(text).strip()
+        matches = list(numeric_pattern.finditer(text))
+        if not matches:
+            continue
+        center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
+        center_x, center_y = rotate_coords(
+            center_x, center_y, page_width, page_height, page_rotation
+        )
+        # Ignore only short integer grid labels right at the page border.
+        # A broad quarter-page band incorrectly discarded real dimensions
+        # such as 1947 near the top of the drawing.
+        edge_distance = min(center_y, display_height - center_y)
+        if re.fullmatch(r"\d{1,2}", text) and edge_distance <= display_height * .035:
+            continue
+        # For multiplier callouts such as 4X Ø10, use the dimension (10),
+        # rather than the quantity (4).
+        match = matches[1] if len(matches) > 1 and re.search(r"\d\s*[xX×]\s*", text) else matches[0]
+        nominal = match.group(0).replace(",", ".")
+        try:
+            float(nominal)
+        except ValueError:
+            continue
+        distance = ((center_x - point_x) ** 2 + (center_y - point_y) ** 2) ** .5
+        candidates.append((distance, nominal))
+    return min(candidates, default=(None, ""))[1]
+
+
+def iso_2768_m_tolerance(nominal, characteristic=""):
+    """DIN ISO 2768-m dimensional tolerance from the supplied reference table."""
+    try:
+        value = abs(float(nominal))
+    except (TypeError, ValueError):
+        return ""
+
+    name = str(characteristic).strip().lower()
+    if any(term in name for term in ("angle", "flatness", "straightness", "perpendicular", "symmetry", "run-out", "runout", "parallelism", "concentricity")):
+        # Angular and geometric tolerances need additional drawing data or use
+        # a different tolerance zone, so don't infer them from this field.
+        return ""
+    elif "radius" in name or "chamfer" in name:
+        ranges = [(3, .2), (6, .5), (float("inf"), 1.0)]
+        tol = next((tol for limit, tol in ranges if value <= limit), None) if value >= .5 else None
+    elif any(term in name for term in ("ref dimension", "note", "coating", "aesthetic", "tapping", "riveting", "pem", "torque")):
+        return ""
+    else:
+        ranges = [(3, .1), (6, .1), (30, .2), (120, .3), (400, .5), (1000, .8), (2000, 1.2), (4000, 2.0)]
+        tol = next((tol for limit, tol in ranges if value >= .5 and value <= limit), None)
+
+    return "" if tol is None else f"{tol:.4g}"
+
+
+def copy_worksheet_from_template(source, workbook, title, include_images=True):
+    """Copy a template worksheet into the FAIR workbook, including layout and styles."""
+    target = workbook.create_sheet(title)
+    for row in source.iter_rows():
+        for cell in row:
+            copied = target.cell(row=cell.row, column=cell.column, value=cell.value)
+            if cell.has_style:
+                copied.font = copy(cell.font)
+                copied.fill = copy(cell.fill)
+                copied.border = copy(cell.border)
+                copied.alignment = copy(cell.alignment)
+                copied.number_format = cell.number_format
+                copied.protection = copy(cell.protection)
+            if cell.hyperlink:
+                copied._hyperlink = copy(cell.hyperlink)
+            if cell.comment:
+                copied.comment = copy(cell.comment)
+
+    for merged_range in source.merged_cells.ranges:
+        target.merge_cells(str(merged_range))
+    for key, dimension in source.row_dimensions.items():
+        target_dimension = target.row_dimensions[key]
+        target_dimension.height = dimension.height
+        target_dimension.hidden = dimension.hidden
+        target_dimension.outlineLevel = dimension.outlineLevel
+        target_dimension.collapsed = dimension.collapsed
+    for key, dimension in source.column_dimensions.items():
+        target_dimension = target.column_dimensions[key]
+        target_dimension.width = dimension.width
+        target_dimension.hidden = dimension.hidden
+        target_dimension.bestFit = dimension.bestFit
+        target_dimension.outlineLevel = dimension.outlineLevel
+        target_dimension.collapsed = dimension.collapsed
+        target_dimension.min = dimension.min
+        target_dimension.max = dimension.max
+
+    target.sheet_format = copy(source.sheet_format)
+    target.sheet_properties = copy(source.sheet_properties)
+    target.views = copy(source.views)
+    target.page_setup = copy(source.page_setup)
+    target.page_margins = copy(source.page_margins)
+    target.print_options = copy(source.print_options)
+    target.print_area = source.print_area
+    target.print_title_rows = source.print_title_rows
+    target.print_title_cols = source.print_title_cols
+    target.freeze_panes = source.freeze_panes
+    target.auto_filter.ref = source.auto_filter.ref
+    target.sheet_state = "visible"
+
+    if include_images:
+        for image in source._images:
+            copied_image = WorkbookImage(BytesIO(image._data()))
+            copied_image.anchor = copy(image.anchor)
+            target.add_image(copied_image)
+    return target
+
+
+def add_technical_feasibility_report(workbook, report_balloons, report_headers, include_logo=True):
+    """Append the Technical Feasibility sheet based on the supplied template."""
+    template_book = load_workbook(TECHNICAL_FEASIBILITY_XLSX)
+    try:
+        if "Technical Feasibility" in workbook.sheetnames:
+            del workbook["Technical Feasibility"]
+        feasibility = copy_worksheet_from_template(
+            template_book.worksheets[0], workbook, "Technical Feasibility", include_images=include_logo
+        )
+    finally:
+        template_book.close()
+
+    feasibility["D2"] = report_headers.get("description", "") or ""
+    feasibility["D3"] = report_headers.get("drawing_number", "") or ""
+    feasibility["D4"] = report_headers.get("project", "") or ""
+    feasibility["N2"] = report_headers.get("date", "") or ""
+    feasibility["N3"] = report_headers.get("customer", "") or ""
+    feasibility["N4"] = ""
+
+    first_data_row = 8
+    last_template_row = 20
+    required_last_row = max(last_template_row, first_data_row + len(report_balloons) - 1)
+    for row in range(first_data_row, required_last_row + 1):
+        if row > last_template_row:
+            for column in range(1, 19):
+                feasibility.cell(row=row, column=column)._style = copy(
+                    feasibility.cell(row=last_template_row - 1, column=column)._style
+                )
+            feasibility.row_dimensions[row].height = feasibility.row_dimensions[last_template_row - 1].height
+        for column in range(1, 19):
+            feasibility.cell(row=row, column=column).value = None
+        feasibility.cell(row=row, column=8).value = f'=IF(E{row}="","",E{row}+G{row})'
+        feasibility.cell(row=row, column=9).value = f'=IF(E{row}="","",E{row}-G{row})'
+
+    if required_last_row > last_template_row:
+        for column in range(1, 19):
+            feasibility.cell(row=required_last_row, column=column)._style = copy(
+                feasibility.cell(row=last_template_row, column=column)._style
+            )
+        feasibility.row_dimensions[required_last_row].height = feasibility.row_dimensions[last_template_row].height
+
+    for row, balloon in enumerate(report_balloons, start=first_data_row):
+        feasibility.cell(row=row, column=1).value = balloon["no"]
+        feasibility.cell(row=row, column=3).value = balloon.get("char", "") or ""
+        feasibility.cell(row=row, column=5).value = balloon.get("req", "")
+        feasibility.cell(row=row, column=11).value = balloon.get("feasibility", "") or ""
+        feasibility.cell(row=row, column=13).value = balloon.get("equip", "") or ""
+
+        try:
+            nominal = float(balloon.get("req"))
+            positive = float(balloon.get("pos"))
+            negative = float(balloon.get("neg"))
+        except (TypeError, ValueError):
+            continue
+
+        tolerance_cell = feasibility.cell(row=row, column=7)
+        if abs(positive - negative) < 1e-9:
+            feasibility.cell(row=row, column=6).value = "+/-"
+            tolerance_cell.value = positive
+            feasibility.cell(row=row, column=8).value = f'=IF(E{row}="","",E{row}+G{row})'
+            feasibility.cell(row=row, column=9).value = f'=IF(E{row}="","",E{row}-G{row})'
+        else:
+            feasibility.cell(row=row, column=6).value = "+/-"
+            tolerance_cell.value = f"+{positive:g} / -{negative:g}"
+            feasibility.cell(row=row, column=8).value = f"=E{row}+{positive:g}"
+            feasibility.cell(row=row, column=9).value = f"=E{row}-{negative:g}"
+
+    feasibility.print_area = f"A1:R{required_last_row}"
+    workbook.calculation.fullCalcOnLoad = True
+    workbook.calculation.forceFullCalc = True
+    workbook.calculation.calcMode = "auto"
+
+
 def get_effective_rotation(page):
     return (page.rotation + rotation) % 360
 
@@ -223,7 +631,7 @@ def render_overlays():
         x = x * zoom + offset_x
         y = y * zoom + offset_y
         r = b["r"] * zoom
-        balloon_color = normalize_balloon_color(b.get("color"))
+        balloon_color = balloon_display_color(b)
 
         # Draw connector if this balloon was placed via two-point mode
         if b.get("start_x") is not None and b.get("start_y") is not None:
@@ -279,6 +687,15 @@ def render_overlays():
             fill=outline,
             tags="overlay"
         )
+        if str(b.get("feasibility", "")).strip().lower() == "not feasible":
+            for (x1, y1), (x2, y2) in not_feasible_arrow_segments(x, y, r):
+                canvas.create_line(
+                    x1, y1, x2, y2,
+                    fill=balloon_color,
+                    width=max(2, r / 10),
+                    capstyle=tk.ROUND,
+                    tags="overlay"
+                )
 
 
 def render(force=False):
@@ -350,7 +767,7 @@ def requirement_popup(existing=None):
     popup.title("Edit FAIR Dimension" if existing else "FAIR Dimension Entry")
     apply_icon(popup)
     popup.transient(root)
-    popup.grab_set()
+    # Keep the editor modeless so the PDF canvas can still receive mouse drags.
 
     # Let the grid stretch so buttons can anchor to opposite sides
     popup.columnconfigure(0, weight=1)
@@ -455,6 +872,7 @@ def requirement_popup(existing=None):
     tk.Label(popup, text="- Tol").grid(row=3, column=0, padx=8, pady=5, sticky="e")
     tk.Label(popup, text="+ Tol").grid(row=4, column=0, padx=8, pady=5, sticky="e")
     tk.Label(popup, text="Equipment Used").grid(row=5, column=0, padx=8, pady=5, sticky="e")
+    tk.Label(popup, text="Feasibility").grid(row=6, column=0, padx=8, pady=5, sticky="e")
 
     zone = tk.Entry(popup, validate="key")
 
@@ -517,16 +935,22 @@ def requirement_popup(existing=None):
     )
 
     req = tk.Entry(popup, validate="key")
-    neg = tk.Entry(popup, validate="key")
-    pos = tk.Entry(popup, validate="key")
+    tolerance_vcmd = (popup.register(
+        lambda value: value == "" or re.fullmatch(r"\d*\.?\d*", value) is not None
+    ), "%P")
+    neg = tk.Entry(popup, validate="key", validatecommand=tolerance_vcmd)
+    pos = tk.Entry(popup, validate="key", validatecommand=tolerance_vcmd)
+    tolerance_auto = {"enabled": bool(
+        not existing or existing.get("tol_auto", not existing.get("neg") and not existing.get("pos"))
+    )}
 
     equip = ttk.Combobox(
         popup,
         values = [
             "--- BASIC TOOLS ---",
-            "Visual",
             "Vernier caliper",
             "Digital vernier caliper",
+            "Visual",
             "Digital micrometer",
 
             "--- HEIGHT MEASUREMENT ---",
@@ -557,14 +981,32 @@ def requirement_popup(existing=None):
         ],
         width=28
     )
+    feasibility = ttk.Combobox(
+        popup,
+        values=("", "Feasible", "Not Feasible"),
+        state="normal",
+        width=26,
+    )
+    commit_char = enable_searchable_combobox(char)
+    commit_equip = enable_searchable_combobox(equip)
+    enable_searchable_combobox(feasibility)
+
+    number_vcmd = (popup.register(
+        lambda value: value == "" or value.isdigit()
+    ), "%P")
+    tk.Label(popup, text="Balloon No.").grid(row=7, column=0, padx=8, pady=5, sticky="e")
+    number_entry = tk.Entry(popup, validate="key", validatecommand=number_vcmd)
+    number_entry.grid(row=7, column=1, sticky="w")
 
     if existing:
-        zone.insert(0, existing["zone"])
+        zone.insert(0, format_zone_label(existing["zone"]))
         char.insert(0, existing["char"])
         req.insert(0, existing["req"])
         neg.insert(0, existing["neg"])
         pos.insert(0, existing["pos"])
         equip.insert(0, existing["equip"])
+        feasibility.set(existing.get("feasibility", ""))
+        number_entry.insert(0, str(existing.get("no", balloon_no)))
         _set_fg(zone, "black")
         _set_fg(char, "black")
         _set_fg(req, "black")
@@ -572,6 +1014,7 @@ def requirement_popup(existing=None):
         _set_fg(pos, "black")
         _set_fg(equip, "black")
     else:
+        number_entry.insert(0, str(balloon_no))
         bind_placeholder(zone, last_balloon_cache.get("zone", ""))
         bind_placeholder(char, last_balloon_cache.get("char", ""))
         bind_placeholder(req, last_balloon_cache.get("req", ""))
@@ -585,11 +1028,13 @@ def requirement_popup(existing=None):
     neg.grid(row=3, column=1, sticky="w")
     pos.grid(row=4, column=1, sticky="w")
     equip.grid(row=5, column=1, sticky="w")
+    feasibility.grid(row=6, column=1, sticky="w")
 
     # moves the cursor to the input for ease of use
     zone.focus_set()
 
     def save():
+        number_raw = number_entry.get().strip()
         req_val_raw = get_value(req)
         neg_val_raw = get_value(neg)
         pos_val_raw = get_value(pos)
@@ -600,14 +1045,26 @@ def requirement_popup(existing=None):
         if not req_val_raw:
             messagebox.showwarning("Missing", "Requirement is mandatory")
             return
+        if not number_raw or not number_raw.isdigit() or int(number_raw) < 1:
+            messagebox.showwarning("Invalid balloon number", "Enter a whole number greater than zero.")
+            return
+        valid_tolerance = lambda value: (
+            not value or re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", value) is not None
+        )
+        if not valid_tolerance(neg_val_raw) or not valid_tolerance(pos_val_raw):
+            messagebox.showwarning("Invalid tolerance", "Tolerance fields can contain only numbers and one decimal point.")
+            return
         result.update({
             "action": "save",
-            "zone": get_value(zone),
+            "no": int(number_raw),
+            "zone": format_zone_label(get_value(zone)),
             "char": get_value(char),
             "req": req_val,
             "neg": neg_val,
             "pos": pos_val,
-            "equip": get_value(equip)
+            "equip": get_value(equip),
+            "feasibility": feasibility.get(),
+            "tol_auto": tolerance_auto["enabled"]
         })
         # Update cache on save for new balloons
         if not existing:
@@ -631,26 +1088,52 @@ def requirement_popup(existing=None):
 
     if not existing:
         tk.Label(popup, text="Press TAB to autofill", fg="gray").grid(
-            row=6, column=0, columnspan=2, sticky="w", padx=(20, 0)
+            row=8, column=0, columnspan=2, sticky="w", padx=(20, 0)
         )
         tk.Button(popup, text="Save", width=10, command=save).grid(
-            row=6, column=1, padx=(0, 20), pady=8, sticky="e"
+            row=8, column=1, padx=(0, 20), pady=8, sticky="e"
         )
 
     if existing:
         tk.Button(popup, text="Save", width=10, command=save).grid(
-            row=6, column=0, padx=(20, 0), pady=8, sticky="w"
+            row=8, column=0, padx=(20, 0), pady=8, sticky="w"
         )
         tk.Button(popup, text="Delete", width=10, fg="red", command=delete).grid(
-            row=6, column=1, padx=(0, 20), pady=8, sticky="e"
+            row=8, column=1, padx=(0, 20), pady=8, sticky="e"
         )
 
     # key binds for ease of use
+    def refresh_iso_tolerance(event=None):
+        if not tolerance_auto["enabled"]:
+            return
+        tolerance = iso_2768_m_tolerance(get_value(req), get_value(char))
+        neg.delete(0, tk.END)
+        pos.delete(0, tk.END)
+        if tolerance:
+            neg.insert(0, tolerance)
+            pos.insert(0, tolerance)
+
+    def mark_tolerance_manual(event):
+        tolerance_auto["enabled"] = False
+
+    req.bind("<KeyRelease>", refresh_iso_tolerance, add="+")
+    char.bind("<KeyRelease>", refresh_iso_tolerance, add="+")
+    char.bind("<<ComboboxSelected>>", refresh_iso_tolerance, add="+")
+    neg.bind("<KeyPress>", mark_tolerance_manual, add="+")
+    pos.bind("<KeyPress>", mark_tolerance_manual, add="+")
+
 
     zone.bind("<Return>", lambda e: char.focus_set())
     zone.bind("<Down>", lambda e: char.focus_set())
 
-    char.bind("<Return>", lambda e: req.focus_set())
+    def accept_and_focus(commit, next_widget):
+        def handle(event):
+            commit(event)
+            next_widget.focus_set()
+            return "break"
+        return handle
+
+    char.bind("<Return>", accept_and_focus(commit_char, req))
     char.bind("<Up>", lambda e: zone.focus_set())
 
     req.bind("<Return>", lambda e: neg.focus_set())
@@ -665,7 +1148,7 @@ def requirement_popup(existing=None):
     pos.bind("<Up>", lambda e: neg.focus_set())
     pos.bind("<Down>", lambda e: equip.focus_set())
 
-    equip.bind("<Return>", lambda e: save())
+    equip.bind("<Return>", accept_and_focus(commit_equip, feasibility))
     equip.bind("<Up>", lambda e: pos.focus_set())
 
     popup.bind("<Escape>", lambda e: popup.destroy())
@@ -845,18 +1328,22 @@ def add_balloon(event):
             start = pending_start
             pending_start = None
 
+    requirement = nearest_drawing_requirement(page, pdf_x, pdf_y)
+    auto_tolerance = iso_2768_m_tolerance(requirement)
     balloons.append({
         "page": current_page_index,
         "no": balloon_no,
         "x": pdf_x,
         "y": pdf_y,
         "r": balloon_radius_slider.get(),
-        "zone": "",
+        "zone": nearest_drawing_zone(page, pdf_x, pdf_y),
         "char": "",
-        "req": "",
-        "neg": "",
-        "pos": "",
+        "req": requirement,
+        "neg": auto_tolerance,
+        "pos": auto_tolerance,
         "equip": "",
+        "feasibility": "",
+        "tol_auto": True,
         "color": normalize_balloon_color(selected_balloon_color),
         "highlight": False,
         "start_x": start["x"] if two_point_mode else None,
@@ -864,29 +1351,9 @@ def add_balloon(event):
     })
 
 
-    render()
-
-    data = requirement_popup()
-
-    # requirement_popup returns {"action": "save"|"delete"|None, ...}
-    if data.get("action") == "save":
-        balloons[-1]["zone"] = data["zone"]
-        balloons[-1]["char"] = data["char"]
-        balloons[-1]["req"]  = data["req"]
-        balloons[-1]["neg"]  = data["neg"]
-        balloons[-1]["pos"]  = data["pos"]
-        balloons[-1]["equip"]  = data["equip"]
-        balloon_no += 1
-        
-        # Mark project as dirty
-        global project_dirty
-        project_dirty = True
-    else:
-        # If the dialog was closed or cancelled, discard the pending balloon
-        balloons.pop()
-        if two_point_mode:
-            clear_pending_start()
-
+    balloon_no += 1
+    global project_dirty
+    project_dirty = True
     render()
     update_two_point_ui()
 
@@ -897,12 +1364,8 @@ def add_balloon(event):
 def delete_balloon(balloon):
     balloons.remove(balloon)
 
-    # renumber globally
-    for i, b in enumerate(balloons, start=1):
-        b["no"] = i
-
     global balloon_no, project_dirty
-    balloon_no = len(balloons) + 1
+    balloon_no = next_balloon_number()
     project_dirty = True
 
     update_balloon_list()
@@ -933,15 +1396,25 @@ def on_balloon_edit(balloon):
     result = requirement_popup(existing=balloon)
 
     if result["action"] == "save":
+        global project_dirty, balloon_no
+        old_number = int(balloon["no"])
+        new_number = result["no"]
+        balloon_index = balloons.index(balloon)
+        balloon["no"] = new_number
+        if new_number != old_number:
+            for offset, following in enumerate(balloons[balloon_index + 1:], start=1):
+                following["no"] = new_number + offset
+            balloon_no = next_balloon_number()
         balloon["zone"] = result["zone"]
         balloon["char"] = result["char"]
         balloon["req"]  = result["req"]
         balloon["neg"]  = result["neg"]
         balloon["pos"]  = result["pos"]
         balloon["equip"]  = result["equip"]
+        balloon["feasibility"] = result["feasibility"]
+        balloon["tol_auto"] = result["tol_auto"]
         
         # Mark project as dirty
-        global project_dirty
         project_dirty = True
 
     elif result["action"] == "delete":
@@ -1140,7 +1613,7 @@ def undo():
     for i in reversed(range(len(balloons))):
         if balloons[i]["page"] == current_page_index:
             balloons.pop(i)
-            balloon_no -= 1
+            balloon_no = next_balloon_number()
             project_dirty = True
             break
     render()
@@ -1231,6 +1704,7 @@ def update_balloon_list():
                 f"{str(round(to_number_list_item(b['req']) + to_number_list_item(b['pos']), 2)):<{w_tol}} | "
                 f"{str(b['equip']):<{w_equip}}"
             )
+    balloon_listbox.see(tk.END)
 
 # =====================================================
 # SAVE BALLOONED PDF
@@ -1282,7 +1756,7 @@ def save_pdf():
             # visual orientation, so draw directly at raw coords: no transform.
             x, y = b["x"], b["y"]
             r = b["r"]
-            balloon_rgb = hex_to_fitz_rgb(b.get("color"))
+            balloon_rgb = hex_to_fitz_rgb(balloon_display_color(b))
 
             # Draw connector line if this was a two-point balloon.
             if b.get("start_x") is not None and b.get("start_y") is not None:
@@ -1306,6 +1780,9 @@ def save_pdf():
                 )
 
             p.draw_oval(fitz.Rect(x - r, y - r, x + r, y + r), color=balloon_rgb, width=r / 10)
+            if str(b.get("feasibility", "")).strip().lower() == "not feasible":
+                for (x1, y1), (x2, y2) in not_feasible_arrow_segments(x, y, r):
+                    p.draw_line(fitz.Point(x1, y1), fitz.Point(x2, y2), color=balloon_rgb, width=max(1, r / 10))
             text = str(b["no"])
             font_size = r
             try:
@@ -1328,9 +1805,25 @@ def save_pdf():
 # =====================================================
 # SAVE REPORT
 # =====================================================
-def save_report():
+def _save_report_impl():
     if not doc:
         messagebox.showwarning("No File", "No file to save Report")
+        return
+
+    if not os.path.isfile(TECHNICAL_FEASIBILITY_XLSX):
+        messagebox.showerror(
+            "Missing Template",
+            "Technical Feasibility template is missing. Place "
+            "TECHNICAL_FEASIBILITY_TEMPLATE.xlsx beside the app."
+        )
+        return
+
+    if not os.path.isfile(TEMPLATE_XLSX):
+        messagebox.showerror(
+            "Missing Template",
+            "First Article Report template is missing. Place "
+            "FAIR_REPORT_TEMPLATE.xlsx beside the app."
+        )
         return
 
     if not balloons:
@@ -1357,9 +1850,15 @@ def save_report():
     if not report_file:
         return
 
-    shutil.copy(TEMPLATE_XLSX, report_file)
-    wb = load_workbook(report_file)
-    ws = wb.active
+    # Build from the FAIR template in memory. This avoids leaving a blank
+    # template at the chosen destination if any later export step fails.
+    wb = load_workbook(TEMPLATE_XLSX)
+    if "FAIR" not in wb.sheetnames:
+        raise ValueError("The First Article template does not contain a FAIR sheet.")
+    for sheet in list(wb.worksheets):
+        if sheet.title != "FAIR":
+            wb.remove(sheet)
+    ws = wb["FAIR"]
 
     for key, cell in HEADER_CELL_MAP.items():
         val = headers.get(key)
@@ -1447,15 +1946,29 @@ def save_report():
         write_num(_c6, b["pos"])
         _c7 = ws.cell(row=row, column=7)
         write_num(_c7, b["neg"])
-        val8 = round(to_number_list_item(b['req']) - to_number_list_item(b['neg']), 2)
+        val8 = "" if b["req"] in ("", None) else round(to_number_list_item(b['req']) - to_number_list_item(b['neg']), 2)
         _c8 = ws.cell(row=row, column=8)
         write_num(_c8, val8)
-        val9 = round(to_number_list_item(b['req']) + to_number_list_item(b['pos']), 2)
+        val9 = "" if b["req"] in ("", None) else round(to_number_list_item(b['req']) + to_number_list_item(b['pos']), 2)
         _c9 = ws.cell(row=row, column=9)
         write_num(_c9, val9)
         ws.cell(row=row, column=10).value = b["equip"]
         row += 1
 
+    drawing_number = headers.get("drawing_number", "")
+    part_number = headers.get("part_number", "")
+    if drawing_number and part_number:
+        drawing_number = f"{drawing_number} / {part_number}"
+    else:
+        drawing_number = drawing_number or part_number
+    tfr_headers = {
+        "description": headers.get("part_name", ""),
+        "drawing_number": drawing_number,
+        "project": headers.get("fair_number", ""),
+        "date": headers.get("inspection_date", ""),
+        "customer": headers.get("customer_name", ""),
+    }
+    add_technical_feasibility_report(wb, balloons, tfr_headers)
     wb.save(report_file)
     messagebox.showinfo("Saved", f"FAIR report created:\n{report_file}")
     try:
@@ -1463,6 +1976,18 @@ def save_report():
             os.startfile(report_file)
     except Exception:
         pass
+
+
+def save_report():
+    """Run report export and show failures in the app instead of leaving a blank file."""
+    try:
+        _save_report_impl()
+    except Exception as exc:
+        messagebox.showerror(
+            "Report export failed",
+            "The report could not be completed, so no finished workbook was saved.\n\n"
+            f"{type(exc).__name__}: {exc}"
+        )
 
 
 # =====================================================
@@ -1502,6 +2027,8 @@ def save_project_to_path(project_file):
             "neg": b["neg"],
             "pos": b["pos"],
             "equip": b["equip"],
+            "feasibility": b.get("feasibility", ""),
+            "tol_auto": b.get("tol_auto", False),
             "color": normalize_balloon_color(b.get("color"))
         }
         # Include connector data if present
@@ -1662,12 +2189,14 @@ def load_project_from_path(project_file, show_success_msg=True, prompt_for_pdf=T
             "x": balloon_data["x"],
             "y": balloon_data["y"],
             "r": balloon_data["r"],
-            "zone": balloon_data["zone"],
+            "zone": format_zone_label(balloon_data["zone"]),
             "char": balloon_data["char"],
             "req": balloon_data["req"],
             "neg": balloon_data["neg"],
             "pos": balloon_data["pos"],
             "equip": balloon_data["equip"],
+            "feasibility": balloon_data.get("feasibility", ""),
+            "tol_auto": balloon_data.get("tol_auto", False),
             "color": normalize_balloon_color(balloon_data.get("color")),
             "highlight": False,  # UI state not saved
             "start_x": balloon_data.get("start_x"),
@@ -1676,7 +2205,7 @@ def load_project_from_path(project_file, show_success_msg=True, prompt_for_pdf=T
         balloons.append(balloon)
 
     # Recalculate balloon number
-    balloon_no = len(balloons) + 1
+    balloon_no = next_balloon_number()
 
     # Reset session state
     current_page_index = 0

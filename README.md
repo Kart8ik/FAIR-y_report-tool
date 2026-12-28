@@ -1,179 +1,120 @@
-## FAIR-y
+# FAIR-y
 
-Desktop application for annotating engineering drawings with indexed inspection callouts, capturing dimensional data (characteristic, requirement, tolerances, equipment), and generating structured First Article Inspection Reports (FAIR) with project persistence and export workflows.
+Desktop tool for ballooning engineering drawings and preparing First Article Inspection Reports (FAIR). The Windows release also produces a Technical Feasibility worksheet in the same Excel workbook.
 
-![FAIR-y Application](image.png)
+Original project by Karthik, [Kart8ik/FAIR-y_report-tool](https://github.com/Kart8ik/FAIR-y_report-tool). This README records the changes in this workspace compared with the public master branch. The exact commit originally downloaded was not recorded.
 
-This repo has two company-specific variants of the same app:
-- `test.py`: Company A workflow using `FORMAT.xlsx`
-- `test2.py`: Company B (WORBYN) workflow using `FORMAT_WORBYN_2.xlsx`
+![FAIR-y application](image.png)
 
-Both variants share the same UI patterns, project file format (`.fairy`), and annotation workflow.
+## Windows release
 
-### Core Features
+Build the Windows EXE using the instructions below, or extract a separately shared `FAIR-y-Windows.zip` and run `FAIR-y.exe`. The packaged app includes the report templates and Python dependencies. Generated builds are excluded from this repository.
 
-#### PDF Annotation and Review
-- Open and render multi-page PDFs with page caching for smooth navigation
-- Add numbered balloons with right-click
-- Two-point mode: place a start point and balloon end point with connector line
-- Pan with left-click drag
-- Zoom with mouse wheel, keyboard, or zoom slider
-- Rotate page view left/right from toolbar or keyboard
-- Undo last balloon on current page (`Ctrl+Z`)
+The EXE is built for Windows. To use the app on macOS, run the Python source with compatible dependencies or build a separate macOS application on a Mac. The Windows EXE does not run natively on macOS.
 
-#### Balloon Metadata Entry
-- Per-balloon fields: Zone, Characteristic, Requirement, `-Tol`, `+Tol`, Equipment
-- Characteristic and Equipment dropdown catalogs
-- Placeholder memory for repeated entries (fast data entry)
-- Inline edit/delete from list view (double click, Enter, Delete)
-- Temporary highlight when editing selected balloon
+## Changes from the original project
 
-#### Color Features (New)
-- `Pick Balloon Color` toolbar action
-- Color swatch preview in toolbar
-- Balloon preview updates with current zoom and selected color
-- Balloon color stored per balloon
-- Selected default balloon color restored when loading a project
+### Drawing entry and automatic values
 
-#### Header Management
-- Dedicated Headers popup for report metadata
-- Header values stored inside `.fairy` project files
-- Missing header confirmation before report export
-- `Ctrl+H` shortcut to open headers quickly
+- Place a balloon immediately with a right-click. Add several balloons first and enter their details later by opening each row.
+- The app reads the nearest numeric dimension in the PDF text and fills Requirement. Decimal commas are converted to decimal points. Multiplier callouts such as `4X Ø10` use the dimension rather than the quantity.
+- The requirement detector no longer discards all whole numbers near the top and bottom of a page. It filters short grid numbers close to the border so dimensions such as 1947 can be selected.
+- Zone labels use a hyphen, such as `A-1`, `A-2` and `B-1`. The app reads each page's grid independently.
+- Grid detection supports numbers across the top and letters down the sides, as well as letters across the top and numbers down the sides. It looks for sequences along the borders to avoid treating drawing dimensions as grid labels.
+- If the grid cannot be identified or opposing borders disagree, Zone is left blank for manual entry. Grid boundaries are estimated from label positions. Review balloons near boundaries.
+- Positive and negative tolerances are filled using the supplied DIN ISO 2768 class **m (medium)** table for supported nominal sizes and characteristics. Class c is not used.
+- Radius and chamfer values use the applicable ranges in the implementation. Angular, geometric and other unsupported characteristics are left for manual tolerance entry. Editing a tolerance manually stops automatic replacement for that balloon.
+- Tolerance inputs accept digits and one decimal point. The list and FAIR report show calculated lower and upper limits.
 
-#### Project Management
-- Save and load projects as `.fairy` JSON
-- Auto-restore last project on startup (AppData state file)
-- Dirty state tracking with unsaved-change close prompt
-- Save current project silently when path already exists
-- Relink PDF if original path is missing during project load
+### Editing and navigation
 
-#### Export Options
-- Ballooned PDF export (includes circles, numbers, connectors, and colors)
-- Excel FAIR report export with dynamic row insertion and style preservation
-- Automatic tolerance-derived lower/upper values in list/report
+- Characteristic Designator, Equipment Used and Feasibility support typing and completion. Enter accepts a matching choice. The fields remain editable after a pause, including Backspace.
+- Prefix completion appears in the field without opening the native dropdown automatically. The dropdown arrow remains available for browsing. Enter also accepts a matching keyword when there is no prefix match.
+- Characteristic and equipment catalogs are available in the editor. Enter moves from Characteristic to Requirement and from Equipment to Feasibility.
+- Balloon numbers start in sequence. Edit Balloon No. to change it. Later balloons continue from the edited number, and duplicate numbers are allowed.
+- The balloon list scrolls to its newest rows. Double-click a row or press Enter on the selected row to edit it.
+- The dimension editor stays open while the drawing canvas can be panned with a left-button drag. Existing zoom, rotation and two-point placement controls remain available.
 
-### Controls and Shortcuts
+### Feasibility and appearance
 
-#### Mouse
-- Right-click: add balloon (or start/end in two-point mode)
-- Left-click drag: pan canvas
-- Mouse wheel: zoom centered on cursor
-- Double-click list row: edit balloon
+- Each balloon has a Feasibility choice of Feasible or Not Feasible.
+- Feasible balloons are green. Not Feasible balloons are red and show an outward arrow. Balloons without a decision retain their selected color.
+- Feasibility is saved and restored with the project and is written to the Technical Feasibility sheet.
 
-#### Keyboard
-- `Ctrl+O`: Open PDF
-- `Ctrl+P`: Open Project
-- `Ctrl+Shift+P`: Save Project
-- `Ctrl+S`: Save PDF
-- `Ctrl+Shift+S`: Save Report
-- `Ctrl+H`: Open Headers
-- `Shift+C`: Pick Balloon Color
-- `Ctrl+T`: Toggle two-point mode
-- `Ctrl+Z`: Undo last balloon on current page
-- `Shift+Left` / `Shift+Right`: Rotate page view
-- `Ctrl+=` / `Ctrl++`: Zoom in
-- `Ctrl+-`: Zoom out
-- `Shift+Up` / `Shift+Down`: Increase/decrease balloon size
-- `Enter`: Edit selected balloon in list
-- `Delete`: Delete selected balloon in list
-- `Ctrl+/`: Show shortcuts window
-- `Ctrl+Q`: Close app (with unsaved-changes flow)
-- `Esc`: Close active popup
+### Excel reports and export
 
-### `.fairy` Project Format
+- Save Report creates one workbook containing `FAIR` and `Technical Feasibility` for the current Windows build.
+- The FAIR sheet uses `FAIR_REPORT_TEMPLATE.xlsx` and includes balloon number, page, zone, characteristic, requirement, positive and negative tolerances, lower and upper limits, and equipment.
+- The Technical Feasibility sheet uses `TECHNICAL_FEASIBILITY_TEMPLATE.xlsx`. It fills the balloon number, characteristic, nominal value, tolerance, limits, feasibility decision and measurement technique. It copies template formatting, images and page settings and extends rows when needed.
+- The export handles symmetric and asymmetric tolerances. The feasibility sheet uses formulas for limits and requests recalculation when opened in Excel.
+- Report headers are mapped into the templates. The FAIR sheet grows to accommodate additional balloons while preserving the footer layout.
+- The report is assembled in memory before saving. Export failures display the underlying error and avoid leaving a newly created empty workbook at the chosen path.
+- Copying the template uses the worksheet views collection. This fixes the export error caused by trying to assign the read-only worksheet view property.
+- Ballooned PDF export includes balloon colors and feasibility markings. Project files retain the new fields, tolerance mode and optional connector coordinates.
 
-Projects are JSON with versioned structure. Key sections include:
-- `pdf`: source path and page count
-- `view`: rotation and selected default balloon color
-- `headers`: report metadata for active variant
-- `balloons`: geometry, annotation values, optional connector points, color
+### Build and housekeeping
 
-Example:
+- The Windows build includes both Excel templates and the application icon through `FAIR-y.spec`.
+- The Windows release can be packaged as one EXE and one ZIP in `dist`. Generated builds and temporary PyInstaller folders are excluded from version control.
+- The current Windows build uses `test2.py`. `test.py` remains a separate company workflow in the source tree.
 
-```json
-{
-  "version": 1,
-  "pdf": {
-    "path": "C:/path/sample.pdf",
-    "page_count": 2
-  },
-  "view": {
-    "rotation": 0,
-    "selected_balloon_color": "#0095ff"
-  },
-  "headers": {
-    "part_number": "PN-001"
-  },
-  "balloons": [
-    {
-      "page": 0,
-      "no": 1,
-      "x": 305.33,
-      "y": 156.66,
-      "r": 6,
-      "zone": "A1",
-      "char": "Length",
-      "req": 120,
-      "neg": 0.1,
-      "pos": 0.2,
-      "equip": "Digital vernier caliper",
-      "color": "#ff0000",
-      "start_x": 280.1,
-      "start_y": 190.4
-    }
-  ]
-}
+## Using the app
+
+1. Select **Open PDF** and choose a drawing.
+2. Right-click near each dimension to place a balloon. You can place all balloons before entering details.
+3. Double-click a list row to edit its Zone, Characteristic Designator, Requirement, tolerances, Equipment Used, Feasibility or Balloon No. Check the automatically detected values against the drawing.
+4. Select **Headers** to enter report metadata.
+5. Select **Save Project** to keep the editable `.fairy` project. Keep the source PDF available for reopening it.
+6. Select **Save PDF** for the ballooned drawing or **Save Report** for the Excel workbook.
+
+Left-drag to pan, use the mouse wheel to zoom, and use the toolbar to change pages or rotate the view. Two-point mode connects a start point to a balloon end point.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+O | Open PDF |
+| Ctrl+P | Open project |
+| Ctrl+Shift+P | Save project as |
+| Ctrl+S | Save ballooned PDF |
+| Ctrl+Shift+S | Save report |
+| Ctrl+H | Edit headers |
+| Shift+C | Pick balloon color |
+| Ctrl+T | Toggle two-point mode |
+| Ctrl+Z | Undo last balloon on the current page |
+| Shift+Left / Shift+Right | Rotate view |
+| Ctrl+= / Ctrl+- | Zoom in / out |
+| Shift+Up / Shift+Down | Change balloon size |
+| Enter / Delete | Edit / delete selected list row |
+| Ctrl+/ | Show shortcuts |
+| Ctrl+Q | Close app |
+| Esc | Close active editor |
+
+## Run from source
+
+Install Python for Windows with Tcl/Tk, then open PowerShell in `SourceCode` and run
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pymupdf pillow openpyxl
+.\.venv\Scripts\python.exe test2.py
 ```
 
-### Requirements
+Keep `FAIR_REPORT_TEMPLATE.xlsx`, `TECHNICAL_FEASIBILITY_TEMPLATE.xlsx` and `app-icon.ico` beside the source. The `test.py` variant uses its own company report template and may require additional template files.
 
-Install dependencies:
+## Build the Windows EXE
 
-```bash
-pip install pymupdf pillow openpyxl
+From the same folder, install PyInstaller and run
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean FAIR-y.spec
 ```
 
-Notes:
-- `tkinter` is required and usually bundled with standard Python distributions.
-- Keep the correct template file for the variant you run.
+The build produces `dist\FAIR-y.exe`. To share it, place the EXE in a ZIP. The spec includes the two report templates and icon.
 
-### Run
+## Projects and limitations
 
-Company A:
+Projects are JSON files with the `.fairy` extension. They store the PDF path, page count, view rotation, default color, headers and balloon data. The app remembers the last saved project in `%APPDATA%\FAIR-y\state.json` and can ask for a replacement PDF if the original path is missing.
 
-```bash
-python test.py
-```
-
-Company B (WORBYN):
-
-```bash
-python test2.py
-```
-
-### Build (PyInstaller)
-
-Example build for `test.py`:
-
-```bash
-pyinstaller --onefile --windowed --add-data "FORMAT.xlsx;." --add-data "FORMAT_WORBYN_2.xlsx;." --add-data "app-icon.ico;." --icon=app-icon.ico --name FAIR-y test.py
-```
-
-For `test2.py`, keep the same options and replace the entry script with `test2.py`.
-
-### Session Persistence
-
-App state path:
-- `%APPDATA%\FAIR-y\state.json`
-
-Behavior:
-- Last saved project path is tracked
-- App tries to restore that project at startup
-- If the project/PDF is missing, app starts fresh safely
-
-### Notes
-
-- Rotation and selected balloon color are now part of saved/restored project view state.
-- Guard checks prevent rotate/two-point actions before any PDF is opened.
-- Excel export logic differs between `test.py` and `test2.py` only in template layout and header mapping.
+Automatic dimension and zone detection depend on searchable PDF text. Scanned drawings, unusual grids and crowded callouts can require manual entry. Review requirements, tolerances and zones before issuing an inspection report. General tolerances apply only where the drawing specifies the relevant standard and class.
